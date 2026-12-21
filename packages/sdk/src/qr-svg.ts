@@ -654,8 +654,6 @@ export function generateQrSvg(payload: string, options: QrSvgOptions = {}): stri
     throw new VeritagError("QR size must be a positive finite number", "INVALID_QR_OPTIONS");
   }
 
-  const matrix = encodeQrMatrix(payload);
-  const moduleCount = matrix.length;
   const darkColor = escapeXml(options.darkColor ?? "#0f172a");
   const lightColor = escapeXml(options.lightColor ?? "#ffffff");
   const viewBoxWidth = moduleCount + margin * 2;

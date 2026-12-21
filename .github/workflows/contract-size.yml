@@ -15,6 +15,10 @@ permissions:
   contents: read
   pull-requests: write
 
+env:
+  # Pinned so the binary cache below has a stable key; bump deliberately.
+  STELLAR_CLI_VERSION: "27.0.0"  # matches soroban-sdk 27 in Cargo.toml
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -46,8 +50,16 @@ jobs:
         with:
           workspaces: pr
 
+      - name: Cache stellar-cli binary
+        id: stellar-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/stellar
+          key: stellar-cli-${{ env.STELLAR_CLI_VERSION }}-${{ runner.os }}
+
       - name: Install stellar-cli
-        run: cargo install --locked stellar-cli
+        if: steps.stellar-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked stellar-cli --version "${{ env.STELLAR_CLI_VERSION }}"
 
       - name: Measure base WASM sizes
         if: github.event_name == 'pull_request'
@@ -57,7 +69,7 @@ jobs:
           fi
 
       - name: Measure PR WASM sizes and generate diff report
-        id: size-check
+        id: diff
         run: |
           chmod +x pr/scripts/check-contract-size.sh
           BASE_ARG=""
@@ -68,9 +80,14 @@ jobs:
             --output-json "${{ runner.temp }}/pr-sizes.json" \
             $BASE_ARG \
             --output-md "${{ runner.temp }}/size-diff.md"
+          if [[ -f "${{ runner.temp }}/size-diff.md" ]]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Post or update PR size diff comment
-        if: always() && github.event_name == 'pull_request' && hashFiles(format('{0}/size-diff.md', runner.temp)) != ''
+        if: always() && github.event_name == 'pull_request' && steps.diff.outputs.exists == 'true'
         uses: actions/github-script@v7
         with:
           script: |

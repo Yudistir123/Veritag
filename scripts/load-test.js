@@ -17,13 +17,18 @@
  *
  * Configuration via environment variables (pass with -e KEY=VALUE):
  *   BASE_URL              Backend base URL   (default: http://localhost:4000)
- *   BRAND_ADDRESS         Stellar brand address used in test data
- *   BATCH_ID              64-char hex batch ID
- *   UNIT_ID               64-char hex unit ID (for /api/units/verify)
+ *   PROFILE               smoke (1 VU, 30 s sanity) or full (default ramp)
+ *   SEED_FILE             JSON fixture file: { brandAddress, batchId,
+ *                         unitId, serials[] } from a seeded environment
+ *   BRAND_ADDRESS         Stellar brand address (overrides SEED_FILE)
+ *   BATCH_ID              64-char hex batch ID (overrides SEED_FILE)
+ *   UNIT_ID               64-char hex unit ID (overrides SEED_FILE); sent
+ *                         as the expected unit on activate requests
  *
  * Run (requires k6 ≥ 0.49):
+ *   k6 run -e PROFILE=smoke scripts/load-test.js
  *   k6 run scripts/load-test.js
- *   k6 run -e BASE_URL=http://staging.example.com scripts/load-test.js
+ *   k6 run -e BASE_URL=http://staging.example.com -e SEED_FILE=seed.json scripts/load-test.js
  *
  * Run with output summary (HTML report):
  *   k6 run --out json=results.json scripts/load-test.js
@@ -45,18 +50,36 @@ const relayerQueueErrors = new Counter("relayer_queue_errors");
 // ---------------------------------------------------------------------------
 // Test configuration
 // ---------------------------------------------------------------------------
-const BASE_URL       = __ENV.BASE_URL       || "http://localhost:4000";
-const BRAND_ADDRESS  = __ENV.BRAND_ADDRESS  || "GCFGKLCBV5IGJYGRR7FJNU53HFV5674PMQNNJT6HRAFGUAHZ7V3ZELXR";
-const BATCH_ID       = __ENV.BATCH_ID       || "a".repeat(64);
-// Use a fixed unit ID for verify (read-only, deterministic).
-const UNIT_ID        = __ENV.UNIT_ID        || "b".repeat(64);
+const BASE_URL = __ENV.BASE_URL || "http://localhost:4000";
+const PROFILE  = (__ENV.PROFILE || "full").toLowerCase();
+if (PROFILE !== "smoke" && PROFILE !== "full") {
+  throw new Error(`Unknown PROFILE '${__ENV.PROFILE}'. Use PROFILE=smoke or PROFILE=full.`);
+}
+
+// Optional seeded fixtures (init context only: open() is not available
+// inside VU code). Explicit -e variables win over the seed file.
+let seed = {};
+if (__ENV.SEED_FILE) {
+  seed = JSON.parse(open(__ENV.SEED_FILE));
+}
+const BRAND_ADDRESS = __ENV.BRAND_ADDRESS || seed.brandAddress ||
+  "GCFGKLCBV5IGJYGRR7FJNU53HFV5674PMQNNJT6HRAFGUAHZ7V3ZELXR";
+const BATCH_ID = __ENV.BATCH_ID || seed.batchId || "a".repeat(64);
+const UNIT_ID  = __ENV.UNIT_ID  || seed.unitId  || "b".repeat(64);
+const SEED_SERIALS = Array.isArray(seed.serials) ? seed.serials : [];
 // Serial range to spread activate attempts across many unique serials so
 // they hit the "unit not yet activated" code path rather than the duplicate
 // path (which would short-circuit the relayer queue).
 const SERIAL_PREFIX  = "load-test-serial-";
 
+const SMOKE_STAGES = [
+  { duration: "10s", target: 1 },
+  { duration: "20s", target: 1 },
+  { duration: "5s",  target: 0 },
+];
+
 export const options = {
-  stages: [
+  stages: PROFILE === "smoke" ? SMOKE_STAGES : [
     // Stage 1: Warm-up
     { duration: "30s",  target: 50   },
     // Stage 2: Ramp-up
@@ -74,8 +97,11 @@ export const options = {
   thresholds: {
     // p95 latency for all successful (HTTP 2xx) requests must be < 250 ms.
     "http_req_duration{status:200}": ["p(95)<250"],
-    // Less than 1 % of all requests should fail.
+    // Less than 1 % of requests should fail. Expected 400/409 activate
+    // responses are marked expected via http.setResponseCallback below,
+    // so they no longer trip this threshold unconditionally.
     http_req_failed: ["rate<0.01"],
+    "http_req_failed{scenario:activate}": ["rate<0.01"],
     // Scenario-specific thresholds.
     verify_duration_ms:   ["p(95)<250"],
     activate_duration_ms: ["p(95)<500"],
@@ -95,11 +121,20 @@ function uniqueSerial(vu, iter) {
   return `${SERIAL_PREFIX}${vu}-${iter}`;
 }
 
+// Prefer real seeded serials (verify hits existing units); fall back to
+// synthetic serials when no seed file was provided.
+function pickSerial(vu, iter) {
+  if (SEED_SERIALS.length > 0) {
+    return SEED_SERIALS[(vu + iter) % SEED_SERIALS.length];
+  }
+  return uniqueSerial(vu, iter);
+}
+
 // ---------------------------------------------------------------------------
 // Scenario: GET /v1/verify/:brand/:batch/:serial (read-heavy path)
 // ---------------------------------------------------------------------------
 function scenarioVerify() {
-  const serial = uniqueSerial(__VU, __ITER);
+  const serial = pickSerial(__VU, __ITER);
   const url = `${BASE_URL}/v1/verify/${BRAND_ADDRESS}/${BATCH_ID}/${encodeURIComponent(serial)}`;
 
   const res = http.get(url, { tags: { scenario: "verify" } });
@@ -132,12 +167,17 @@ function scenarioActivate() {
     secret:     `secret-${__VU}-${__ITER}`,
     firstOwner: BRAND_ADDRESS, // re-use brand address as a placeholder owner
     proof:      [],
+    unitId:     UNIT_ID,
   });
 
+  // 201 newly activated, 400 invalid proof and 409 duplicate are all
+  // expected outcomes of this scenario — only 5xx counts as failed.
+  http.setResponseCallback(http.expectedStatuses(201, 400, 409));
   const res = http.post(`${BASE_URL}/v1/activate`, payload, {
     headers: jsonHeaders,
     tags: { scenario: "activate" },
   });
+  http.setResponseCallback(http.expectedStatuses(200, 299));
 
   // 201 = newly activated, 400/409 are expected for invalid proof / duplicate
   // — only treat 5xx as queue/relayer failures.
@@ -193,11 +233,14 @@ export default function () {
 export function setup() {
   const res = http.get(`${BASE_URL}/health`);
   if (res.status !== 200) {
-    console.error(`[setup] Backend not reachable at ${BASE_URL}/health (got ${res.status}). Aborting.`);
-    // Returning a non-zero exit code from setup isn't directly supported by
-    // k6, but logging the error ensures the operator notices it in CI output.
+    // Throwing in setup aborts the whole run before any VU starts.
+    throw new Error(
+      `[setup] Backend not reachable at ${BASE_URL}/health (got ${res.status}). Aborting.`,
+    );
   }
-  console.log(`[setup] Backend healthy at ${BASE_URL}`);
+  console.log(
+    `[setup] Backend healthy at ${BASE_URL} (profile=${PROFILE}, brand=${BRAND_ADDRESS}, batch=${BATCH_ID}, unit=${UNIT_ID}, seeded serials=${SEED_SERIALS.length})`,
+  );
 }
 
 // ---------------------------------------------------------------------------

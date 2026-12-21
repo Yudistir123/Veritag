@@ -3,14 +3,21 @@
  * restore-state.ts
  *
  * Restores a Veritag DB snapshot created by snapshot-state.ts.
- * All five tables are wiped and re-populated inside a single transaction,
+ * Tables are wiped and re-populated inside a single transaction,
  * respecting FK constraints (delete leaf → root, insert root → leaf).
+ * Accepts schema version 2 and legacy version 1 snapshots (v1 restores
+ * only its five tables; the v2-only tables are left untouched).
  *
  * Usage:
- *   tsx scripts/restore-state.ts <name>
+ *   tsx scripts/restore-state.ts <name> [--dry-run] [--force]
+ *
+ * Safeguards: --dry-run reports what would change and writes nothing.
+ * A real restore requires --force; in production (NODE_ENV=production)
+ * --force is mandatory and there is no other way through.
  *
  * Example:
- *   tsx scripts/restore-state.ts pre-deploy-v2
+ *   tsx scripts/restore-state.ts pre-deploy-v2 --dry-run
+ *   tsx scripts/restore-state.ts pre-deploy-v2 --force
  */
 
 import pg from "pg";
@@ -22,17 +29,64 @@ import { fileURLToPath } from "url";
 // Types
 // ---------------------------------------------------------------------------
 
+type Row = Record<string, unknown>;
+
 interface Snapshot {
-  version: 1;
+  version: 1 | 2;
   name: string;
   createdAt: string;
   tables: {
-    brands: Record<string, unknown>[];
-    batches: Record<string, unknown>[];
-    batch_units: Record<string, unknown>[];
-    units: Record<string, unknown>[];
-    claims: Record<string, unknown>[];
+    brands: Row[];
+    batches: Row[];
+    batch_units: Row[];
+    units: Row[];
+    claims: Row[];
+    // Version 2 only; absent in legacy v1 snapshots.
+    service_centers?: Row[];
+    passkey_wallets?: Row[];
+    unit_events?: Row[];
+    unit_provenance_edges?: Row[];
+    indexer_state?: Row[];
   };
+}
+
+export const SNAPSHOT_NAME_PATTERN = /^[a-zA-Z0-9._-]+$/;
+
+/** Reject names that could escape .snapshots/ (path traversal, separators). */
+export function validateSnapshotName(name: string): boolean {
+  return SNAPSHOT_NAME_PATTERN.test(name) && !name.includes("..");
+}
+
+export interface RestoreArgs {
+  name: string | undefined;
+  dryRun: boolean;
+  force: boolean;
+  unknown: string[];
+}
+
+export function parseRestoreArgs(argv: string[]): RestoreArgs {
+  const args: RestoreArgs = { name: undefined, dryRun: false, force: false, unknown: [] };
+  for (const arg of argv) {
+    if (arg === "--dry-run") args.dryRun = true;
+    else if (arg === "--force") args.force = true;
+    else if (arg.startsWith("--")) args.unknown.push(arg);
+    else if (args.name === undefined) args.name = arg;
+    else args.unknown.push(arg);
+  }
+  return args;
+}
+
+/**
+ * Decide whether a restore may proceed. Dry runs always may; a writing
+ * restore needs --force, and production never proceeds without it.
+ */
+export function restoreGuard(args: RestoreArgs, nodeEnv: string | undefined): string | null {
+  if (args.dryRun) return null;
+  if (args.force) return null;
+  if (nodeEnv === "production") {
+    return "Refusing to restore in production without --force. Re-run with --dry-run to preview, or --force to proceed.";
+  }
+  return "Refusing to wipe and restore without --force. Re-run with --dry-run to preview, or --force to proceed.";
 }
 
 // ---------------------------------------------------------------------------
@@ -44,7 +98,7 @@ const __dirname = dirname(__filename);
 const WORKSPACE_ROOT = join(__dirname, "..");
 
 function usage(): never {
-  console.error("Usage: tsx scripts/restore-state.ts <name>");
+  console.error("Usage: tsx scripts/restore-state.ts <name> [--dry-run] [--force]");
   process.exit(1);
 }
 
@@ -206,15 +260,92 @@ async function insertClaims(
   }
 }
 
+
+// ---------------------------------------------------------------------------
+// Generic INSERT for version-2 tables (explicit column allowlists)
+// ---------------------------------------------------------------------------
+
+const V2_TABLE_COLUMNS: Record<string, { columns: string[]; conflict: string }> = {
+  service_centers: {
+    columns: ["brand", "service_center", "authorized", "updated_at"],
+    conflict: "brand, service_center",
+  },
+  passkey_wallets: {
+    columns: [
+      "credential_id", "wallet_address", "public_key_hex", "salt_hex",
+      "recovery_address", "deployed", "created_at",
+    ],
+    conflict: "credential_id",
+  },
+  unit_events: {
+    columns: [
+      "id", "unit_id", "brand", "batch_id", "type", "data",
+      "ledger", "tx_hash", "finalized", "created_at",
+    ],
+    conflict: "id",
+  },
+  unit_provenance_edges: {
+    columns: ["id", "unit_id", "from_node", "to_node", "transition_type", "tx_hash", "block_time"],
+    conflict: "id",
+  },
+  indexer_state: {
+    columns: ["id", "last_ledger", "last_cursor", "updated_at"],
+    conflict: "id",
+  },
+};
+
+async function insertGeneric(
+  client: pg.PoolClient,
+  table: string,
+  rows: Row[],
+): Promise<void> {
+  const spec = V2_TABLE_COLUMNS[table];
+  if (!spec) throw new Error(`No column allowlist for table ${table}`);
+  const { columns, conflict } = spec;
+  const placeholders = columns.map((_, i) => `$${i + 1}`).join(", ");
+  const updates = columns
+    .filter((c) => !conflict.split(", ").includes(c))
+    .map((c) => `${c} = EXCLUDED.${c}`)
+    .join(", ");
+  const sql =
+    `INSERT INTO ${table} (${columns.join(", ")}) VALUES (${placeholders}) ` +
+    `ON CONFLICT (${conflict}) DO UPDATE SET ${updates}`;
+  for (const row of rows) {
+    await client.query(
+      sql,
+      columns.map((c) => {
+        const v = row[c] ?? null;
+        return v !== null && typeof v === "object" ? JSON.stringify(v) : v;
+      }),
+    );
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
 
 async function main(): Promise<void> {
-  const name = process.argv[2];
+  const args = parseRestoreArgs(process.argv.slice(2));
+  const name = args.name;
   if (!name || name.trim() === "") {
     console.error("Error: snapshot name is required.");
     usage();
+  }
+  if (args.unknown.length > 0) {
+    console.error(`Error: unknown argument(s): ${args.unknown.join(", ")}`);
+    usage();
+  }
+  if (!validateSnapshotName(name)) {
+    console.error(
+      `Error: invalid snapshot name '${name}'. Use only letters, digits, '.', '_' and '-' (no path separators or '..').`,
+    );
+    usage();
+  }
+  const guardError = restoreGuard(args, process.env["NODE_ENV"]);
+  if (guardError) {
+    console.error(`Error: ${guardError}`);
+    process.exit(1);
   }
 
   const databaseUrl =
@@ -232,11 +363,33 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  if (snapshot.version !== 1) {
+  if (snapshot.version !== 1 && snapshot.version !== 2) {
     console.error(
-      `Error: unsupported snapshot version '${snapshot.version}'. Only version 1 is supported.`,
+      `Error: unsupported snapshot version '${snapshot.version}'. Supported versions: 1, 2.`,
     );
     process.exit(1);
+  }
+
+  const v2Tables = [
+    "service_centers",
+    "passkey_wallets",
+    "unit_events",
+    "unit_provenance_edges",
+    "indexer_state",
+  ] as const;
+  const presentV2 = v2Tables.filter((t) => Array.isArray(snapshot.tables[t]));
+
+  if (args.dryRun) {
+    const counts = [
+      ...(["brands", "batches", "batch_units", "units", "claims"] as const).map(
+        (t) => `${t}: ${snapshot.tables[t].length}`,
+      ),
+      ...presentV2.map((t) => `${t}: ${snapshot.tables[t]!.length}`),
+    ].join(", ");
+    console.log(
+      `[dry-run] Would wipe and restore snapshot '${name}' (version ${snapshot.version}) (${counts}). No changes written.`,
+    );
+    return;
   }
 
   const pool = new pg.Pool({ connectionString: databaseUrl });
@@ -249,6 +402,11 @@ async function main(): Promise<void> {
     // DELETE in reverse FK order: leaf tables first, root tables last
     // claims → units → batch_units → batches → brands
     // -----------------------------------------------------------------------
+    // v2-only tables first (service_centers references brands); a v1
+    // snapshot leaves them untouched.
+    for (const table of [...presentV2].reverse()) {
+      await client.query(`DELETE FROM ${table}`);
+    }
     await client.query("DELETE FROM claims");
     await client.query("DELETE FROM units");
     await client.query("DELETE FROM batch_units");
@@ -264,18 +422,19 @@ async function main(): Promise<void> {
     await insertBatchUnits(client, snapshot.tables.batch_units);
     await insertUnits(client, snapshot.tables.units);
     await insertClaims(client, snapshot.tables.claims);
+    for (const table of presentV2) {
+      await insertGeneric(client, table, snapshot.tables[table]!);
+    }
 
     await client.query("COMMIT");
 
-    const { brands, batches, batch_units, units, claims } = snapshot.tables;
-    console.log(
-      `Restored snapshot '${name}'` +
-        ` (brands: ${brands.length},` +
-        ` batches: ${batches.length},` +
-        ` batch_units: ${batch_units.length},` +
-        ` units: ${units.length},` +
-        ` claims: ${claims.length})`,
-    );
+    const counts = [
+      ...(["brands", "batches", "batch_units", "units", "claims"] as const).map(
+        (t) => `${t}: ${snapshot.tables[t].length}`,
+      ),
+      ...presentV2.map((t) => `${t}: ${snapshot.tables[t]!.length}`),
+    ].join(", ");
+    console.log(`Restored snapshot '${name}' (version ${snapshot.version}) (${counts})`);
   } catch (err) {
     await client.query("ROLLBACK");
     console.error("Error restoring snapshot (transaction rolled back):", err);
@@ -288,4 +447,9 @@ async function main(): Promise<void> {
   await pool.end();
 }
 
-main();
+const invokedDirectly =
+  process.argv[1] !== undefined &&
+  fileURLToPath(import.meta.url) === process.argv[1];
+if (invokedDirectly) {
+  main();
+}

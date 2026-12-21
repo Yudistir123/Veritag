@@ -100,7 +100,9 @@ k6 run \
 | `BASE_URL` | `http://localhost:4000` | Backend base URL |
 | `BRAND_ADDRESS` | demo address | Stellar G… address of the test brand |
 | `BATCH_ID` | `"a" × 64` | 64-char hex batch ID to include in verify/activate requests |
-| `UNIT_ID` | `"b" × 64` | Reserved for future targeted unit reads |
+| `UNIT_ID` | `"b" × 64` | Expected unit ID sent on activate requests |
+| `PROFILE` | `full` | `smoke` = 1 VU / 35 s sanity run; `full` = ramp profile above |
+| `SEED_FILE` | — | JSON fixture `{ brandAddress, batchId, unitId, serials[] }`; `-e` vars override it |
 
 ### Save results as JSON
 
@@ -114,36 +116,20 @@ Then use the [k6 HTML reporter](https://github.com/benc-uk/k6-reporter) or Grafa
 
 ## Mock server for CI / offline testing
 
-You can run the load test in CI without a real backend by pointing it at a lightweight mock. The simplest option is [json-server](https://github.com/typicode/json-server) or a small Express stub:
-
-### Express mock (Node.js)
-
-Create `scripts/mock-server.js`:
-
-```js
-import express from "express";
-const app = express();
-app.use(express.json());
-
-app.get("/health", (_req, res) => res.json({ status: "ok" }));
-
-app.get("/v1/verify/:brand/:batch/:serial", (_req, res) =>
-  res.json({ status: "AuthenticInactive", authentic: true, scanCount: 1 })
-);
-
-app.post("/v1/activate", (_req, res) =>
-  res.status(201).json({ unitId: "mock", activatedAt: Date.now() })
-);
-
-app.listen(4000, () => console.log("Mock backend on :4000"));
-```
-
-Run it before k6:
+`scripts/mock-load-server.ts` is a zero-dependency (node:http) mock of the
+backend surface the load test exercises — no extra install needed:
 
 ```bash
-node scripts/mock-server.js &
-k6 run scripts/load-test.js
+npx tsx scripts/mock-load-server.ts &   # PORT env, default 4000
+k6 run -e PROFILE=smoke scripts/load-test.js
 ```
+
+It serves `GET /health`, `GET /v1/verify/:brand/:batch/:serial` (200), and
+`POST /v1/activate` (201 first time per serial, 409 on duplicates, 400 on a
+malformed body). The expected 400/409 responses are marked expected in
+`load-test.js` via `http.setResponseCallback`, so they do not trip the
+`http_req_failed` threshold. `setup()` throws and aborts the run when
+`/health` is not 200.
 
 The thresholds are designed so that the mock (which responds in < 1 ms) always passes, confirming the script wiring is correct before running against a real environment.
 
@@ -207,10 +193,10 @@ jobs:
           sudo apt-get update && sudo apt-get install -y k6
 
       - name: Start mock backend
-        run: node scripts/mock-server.js &
+        run: npx tsx scripts/mock-load-server.ts &
 
-      - name: Run k6
-        run: k6 run scripts/load-test.js
+      - name: Run k6 smoke profile
+        run: k6 run -e PROFILE=smoke scripts/load-test.js
 ```
 
 For a full integration test, replace the mock with the real stack using Docker Compose services and the `docker-compose.local.yml` file.

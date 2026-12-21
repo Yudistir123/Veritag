@@ -132,3 +132,74 @@ describe("Snapshot serialization", () => {
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// Hardening (#336): name validation, restore guards, v2 table coverage
+// ---------------------------------------------------------------------------
+
+import {
+  validateSnapshotName as validateSnapshotNameForWrite,
+  SNAPSHOT_TABLES,
+} from "./snapshot-state";
+import {
+  validateSnapshotName as validateSnapshotNameForRestore,
+  parseRestoreArgs,
+  restoreGuard,
+} from "./restore-state";
+
+describe("Snapshot name validation", () => {
+  it.each(["pre-deploy-v2", "demo_v1.2", "A1"])("accepts %s in both scripts", (name) => {
+    expect(validateSnapshotNameForWrite(name)).toBe(true);
+    expect(validateSnapshotNameForRestore(name)).toBe(true);
+  });
+
+  it.each(["../etc/passwd", "..", "a/b", "a\\b", "name with spaces", ""])(
+    "rejects %j in both scripts",
+    (name) => {
+      expect(validateSnapshotNameForWrite(name)).toBe(false);
+      expect(validateSnapshotNameForRestore(name)).toBe(false);
+    },
+  );
+});
+
+describe("Restore safeguards", () => {
+  it("parses name, --dry-run and --force in any order", () => {
+    expect(parseRestoreArgs(["--force", "snap1"])).toMatchObject({
+      name: "snap1",
+      force: true,
+      dryRun: false,
+    });
+    expect(parseRestoreArgs(["snap1", "--dry-run"])).toMatchObject({
+      name: "snap1",
+      dryRun: true,
+      force: false,
+    });
+    expect(parseRestoreArgs(["snap1", "--bogus"]).unknown).toEqual(["--bogus"]);
+  });
+
+  it("always allows dry-run, requires --force to write, especially in production", () => {
+    const dry = parseRestoreArgs(["s", "--dry-run"]);
+    expect(restoreGuard(dry, "production")).toBeNull();
+    const bare = parseRestoreArgs(["s"]);
+    expect(restoreGuard(bare, undefined)).toMatch(/--force/);
+    expect(restoreGuard(bare, "production")).toMatch(/production/);
+    expect(restoreGuard(parseRestoreArgs(["s", "--force"]), "production")).toBeNull();
+  });
+});
+
+describe("Snapshot schema version 2 coverage", () => {
+  it("covers the five v1 tables plus the five v2 tables", () => {
+    expect([...SNAPSHOT_TABLES]).toEqual([
+      "brands",
+      "batches",
+      "batch_units",
+      "units",
+      "claims",
+      "service_centers",
+      "passkey_wallets",
+      "unit_events",
+      "unit_provenance_edges",
+      "indexer_state",
+    ]);
+  });
+});
